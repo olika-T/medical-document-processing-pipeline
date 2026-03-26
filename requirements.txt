@@ -1,0 +1,10 @@
+boto3==1.35.0
+python-dotenv==1.0.1
+pydantic==2.9.0
+cryptography==43.0.0
+pytest==8.3.0
+moto==5.0.0
+python-json-logger==2.0.7
+aws-encryption-sdk==3.2.0
+requests==2.31.0
+Pillow==10.0.0

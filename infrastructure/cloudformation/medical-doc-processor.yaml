@@ -1,0 +1,283 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'HIPAA-Compliant Medical Document Processing Pipeline'
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: medical-doc-processor
+    Description: Name of the project
+
+Resources:
+  # KMS Key for encryption
+  DocumentProcessingKMSKey:
+    Type: AWS::KMS::Key
+    Properties:
+      Description: KMS Key for medical document encryption
+      KeyPolicy:
+        Statement:
+          - Sid: Enable IAM User Permissions
+            Effect: Allow
+            Principal:
+              AWS: !Sub 'arn:aws:iam::${AWS::AccountId}:root'
+            Action: 'kms:*'
+            Resource: '*'
+
+  KMSKeyAlias:
+    Type: AWS::KMS::Alias
+    Properties:
+      AliasName: !Sub 'alias/${ProjectName}-key'
+      TargetKeyId: !Ref DocumentProcessingKMSKey
+
+  # S3 Buckets with encryption
+  RawDocumentsBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub '${ProjectName}-raw-documents-${AWS::AccountId}'
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: aws:kms
+              KMSMasterKeyID: !Ref DocumentProcessingKMSKey
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      VersioningConfiguration:
+        Status: Enabled
+      LifecycleConfiguration:
+        Rules:
+          - Id: DeleteOldVersions
+            Status: Enabled
+            NoncurrentVersionExpirationInDays: 30
+
+  ProcessedDocumentsBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub '${ProjectName}-processed-documents-${AWS::AccountId}'
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: aws:kms
+              KMSMasterKeyID: !Ref DocumentProcessingKMSKey
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  # DynamoDB Table for metadata
+  DocumentMetadataTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub '${ProjectName}-metadata'
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: documentId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: documentId
+          KeyType: HASH
+      SSESpecification:
+        SSEEnabled: true
+        KMSMasterKeyId: !Ref DocumentProcessingKMSKey
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+
+  # IAM Role for Lambda functions
+  LambdaExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: DocumentProcessingPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                  - s3:DeleteObject
+                  - s3:GetObjectTagging
+                  - s3:PutObjectTagging
+                Resource:
+                  - !Sub '${RawDocumentsBucket}/*'
+                  - !Sub '${ProcessedDocumentsBucket}/*'
+              - Effect: Allow
+                Action:
+                  - dynamodb:PutItem
+                  - dynamodb:GetItem
+                  - dynamodb:UpdateItem
+                  - dynamodb:Query
+                Resource: !GetAtt DocumentMetadataTable.Arn
+              - Effect: Allow
+                Action:
+                  - kms:Decrypt
+                  - kms:Encrypt
+                  - kms:GenerateDataKey
+                Resource: !GetAtt DocumentProcessingKMSKey.Arn
+              - Effect: Allow
+                Action:
+                  - rekognition:DetectText
+                  - rekognition:DetectLabels
+                  - rekognition:DetectModerationLabels
+                  - textract:AnalyzeDocument
+                  - textract:DetectDocumentText
+                Resource: '*'
+
+  # Step Functions Role
+  StepFunctionsRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: states.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: StepFunctionsPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - lambda:InvokeFunction
+                Resource: '*'
+
+  # Lambda Functions
+  DocumentClassifierFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${ProjectName}-document-classifier'
+      Runtime: python3.12
+      Handler: lambda_function.lambda_handler
+      Role: !GetAtt LambdaExecutionRole.Arn
+      Code:
+        ZipFile: |
+          import json
+          def lambda_handler(event, context):
+              return {'statusCode': 200, 'body': json.dumps('Placeholder')}
+      Environment:
+        Variables:
+          KMS_KEY_ID: !Ref DocumentProcessingKMSKey
+          DYNAMODB_TABLE: !Ref DocumentMetadataTable
+
+  TextExtractionFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${ProjectName}-text-extraction'
+      Runtime: python3.12
+      Handler: lambda_function.lambda_handler
+      Role: !GetAtt LambdaExecutionRole.Arn
+      Timeout: 300
+      Code:
+        ZipFile: |
+          import json
+          def lambda_handler(event, context):
+              return {'statusCode': 200, 'body': json.dumps('Placeholder')}
+      Environment:
+        Variables:
+          KMS_KEY_ID: !Ref DocumentProcessingKMSKey
+          PROCESSED_BUCKET: !Ref ProcessedDocumentsBucket
+
+  DataValidationFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${ProjectName}-data-validation'
+      Runtime: python3.12
+      Handler: lambda_function.lambda_handler
+      Role: !GetAtt LambdaExecutionRole.Arn
+      Code:
+        ZipFile: |
+          import json
+          def lambda_handler(event, context):
+              return {'statusCode': 200, 'body': json.dumps('Placeholder')}
+      Environment:
+        Variables:
+          DYNAMODB_TABLE: !Ref DocumentMetadataTable
+
+  # Step Functions State Machine
+  DocumentProcessingStateMachine:
+    Type: AWS::StepFunctions::StateMachine
+    Properties:
+      StateMachineName: !Sub '${ProjectName}-workflow'
+      RoleArn: !GetAtt StepFunctionsRole.Arn
+      DefinitionString: !Sub |
+        {
+          "Comment": "Medical Document Processing Workflow",
+          "StartAt": "ClassifyDocument",
+          "States": {
+            "ClassifyDocument": {
+              "Type": "Task",
+              "Resource": "${DocumentClassifierFunction.Arn}",
+              "Next": "CheckSafety"
+            },
+            "CheckSafety": {
+              "Type": "Choice",
+              "Choices": [
+                {
+                  "Variable": "$.isSafe",
+                  "BooleanEquals": false,
+                  "Next": "RejectDocument"
+                }
+              ],
+              "Default": "ExtractText"
+            },
+            "ExtractText": {
+              "Type": "Task",
+              "Resource": "${TextExtractionFunction.Arn}",
+              "Next": "ValidateData"
+            },
+            "ValidateData": {
+              "Type": "Task",
+              "Resource": "${DataValidationFunction.Arn}",
+              "End": true
+            },
+            "RejectDocument": {
+              "Type": "Fail",
+              "Cause": "Document rejected due to safety concerns"
+            }
+          }
+        }
+
+Outputs:
+  RawBucketName:
+    Description: Name of the raw documents S3 bucket
+    Value: !Ref RawDocumentsBucket
+    Export:
+      Name: !Sub '${AWS::StackName}-RawBucket'
+
+  ProcessedBucketName:
+    Description: Name of the processed documents S3 bucket
+    Value: !Ref ProcessedDocumentsBucket
+    Export:
+      Name: !Sub '${AWS::StackName}-ProcessedBucket'
+
+  DynamoDBTableName:
+    Description: Name of the DynamoDB table
+    Value: !Ref DocumentMetadataTable
+    Export:
+      Name: !Sub '${AWS::StackName}-DynamoDBTable'
+
+  KMSKeyId:
+    Description: KMS Key ID for encryption
+    Value: !Ref DocumentProcessingKMSKey
+    Export:
+      Name: !Sub '${AWS::StackName}-KMSKey'
+
+  StateMachineArn:
+    Description: Step Functions State Machine ARN
+    Value: !Ref DocumentProcessingStateMachine
+    Export:
+      Name: !Sub '${AWS::StackName}-StateMachine'
